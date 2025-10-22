@@ -1,0 +1,131 @@
+library(Seurat)
+library(Matrix)
+library(magrittr)
+library(dplyr)
+library(ggplot2)
+library(scales)
+library(stringr)
+library(scuttle)
+library(scran)
+library(scDblFinder)
+library(scater)
+
+options(Seurat.object.assay.version = "v5")
+set.seed(1)
+
+
+pools <- list(Pool11 = list(), Pool12 = list())
+for(pooln in names(pools)){
+	df <- read.csv(paste0("/mnt/disk1/GLP1RA_sn_FASTQ/", pooln, ".csv"))
+   	id_row <- which(df[,1] == "sample_id")
+	pools[[pooln]] <- df[(id_row + 1):nrow(df),1]
+}
+
+for(pooln in names(pools)){
+	for(id in pools[[pooln]]){
+		path = paste0('/mnt/disk1/RawData_GLP1RA/', pooln ,'/outs/per_sample_outs/', id, '/count/sample_filtered_feature_bc_matrix')
+        
+		expression_matrix <- Read10X(data.dir = path)
+		seurat_obj <- CreateSeuratObject(counts = expression_matrix)
+    
+        	seurat_obj$id = id
+        	seurat_obj$seq_batch = pooln
+		sample_info <- strsplit(id, "_")[[1]]
+        	seurat_obj$sample <- sample_info[1]
+        	seurat_obj$region <- sample_info[2]
+    
+        	saveRDS(seurat_obj, file = paste0("/home/Nenghan/GLP1RA_data/HIPPO_data/Raw_counts/", pooln, "/", id,".rds"))
+    }
+}
+
+for(pooln in names(pools)){
+    	path = paste0("/home/Nenghan/GLP1RA_data/HIPPO_data/Raw_counts/", pooln)
+    	pool_objs <- lapply(pools[[pooln]], function(id) {
+            	readRDS(file.path(path, paste0(id, ".rds")))
+    	})
+
+    	merged_obj <- merge(pool_objs[[1]], y = pool_objs[-1], project = pooln) %>% JoinLayers()
+    
+    	saveRDS(merged_obj, file = paste0("/home/Nenghan/GLP1RA_data/HIPPO_data/Raw_counts/", pooln, "/", pooln, ".rds"))
+}
+
+QC <- c()
+for(pooln in names(pools)){
+    	path = paste0("/home/Nenghan/GLP1RA_data/HIPPO_data/Raw_counts/", pooln)
+    
+    	obj <- readRDS(paste0(path, "/", pooln, ".rds"))    	
+	sce <- as.SingleCellExperiment(obj)
+
+    	is.mito <- grep("mt-", rownames(sce))
+    	per.cell <- perCellQCMetrics(sce, subsets=list(Mito=is.mito))
+    
+   	qc.mito <- per.cell$subsets_Mito_percent > 0.5
+    	qc.counts <- isOutlier(per.cell$sum, type="higher", log=TRUE, nmads = 3)
+    	qc.features <- isOutlier(per.cell$detected, type="higher", log=TRUE, nmads = 3)
+    	qc.low.features <- per.cell$detected < 200
+
+    	discard <- qc.mito | qc.features | qc.counts | qc.low.features
+    
+    	obj <- obj[,!discard]
+    	for(sampleid in pools[[pooln]]){
+        	sample_obj <- subset(obj, subset = id == sampleid)
+        	saveRDS(sample_obj, paste0("/home/Nenghan/GLP1RA_data/HIPPO_data/low_quality_filter/", pooln, "/", sampleid, ".rds"))
+    	}
+}
+
+MR <- c(0.004,0.008,0.016,0.024,0.032,0.04,0.048,0.056,0.064,0.072,0.08)
+cells <- c(500,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000)
+doublet_model  <- lm(MR ~ cells)
+
+optimal_PC <- function(object){
+    	pct <- object[["pca"]]@stdev / sum(object[["pca"]]@stdev) * 100
+    	cumu <- cumsum(pct)
+    	co1 <- which(cumu > 90 & pct < 5)[1]
+    	co2 <- sort(which((pct[1:length(pct) - 1] - pct[2:length(pct)]) > 0.1), decreasing = T)[1] + 1
+    	pcs <- min(co1, co2)
+    	cat("optimal nPC:", pcs)
+    	return(pcs)
+}
+
+for(pooln in names(pools)){
+    	for(id in pools[[pooln]]){
+        	path = paste0('/home/Nenghan/GLP1RA_data/HIPPO_data/low_quality_filter/', pooln, '/', id,'.rds')
+
+        	obj <- readRDS(path)
+        	sce <- as.SingleCellExperiment(obj)
+
+		expected_doublet_rate <- predict(doublet_model,  newdata = data.frame(cells = ncol(obj)))
+        	sce <- scDblFinder(
+                        	sce,
+                        	dbr = expected_doublet_rate,
+                        	nfeatures = 5000,
+                        	dims = 71,
+                        	iter = 10,
+                        	includePCs = 70)
+
+        	obj@meta.data$scDblFinder.score <- sce$scDblFinder.score
+        	obj@meta.data$scDblFinder.class <- sce$scDblFinder.class
+        	obj = obj[,obj@meta.data$scDblFinder.class == 'singlet']
+        
+        	saveRDS(obj, file = paste0("/home/Nenghan/GLP1RA_data/HIPPO_data/Doublets_filter/", pooln, "/", id,".rds"))
+   	}
+}
+
+for(pooln in names(pools)){
+    	path = paste0("/home/Nenghan/GLP1RA_data/HIPPO_data/Doublets_filter/", pooln)
+    	
+	pool_objs <- lapply(pools[[pooln]], function(id) {
+            	readRDS(file.path(path, paste0(id, ".rds")))
+    	})
+    	merged_obj <- merge(pool_objs[[1]], y = pool_objs[-1], project = pooln) %>% JoinLayers()
+    
+    	saveRDS(merged_obj, file = paste0("/home/Nenghan/GLP1RA_data/HIPPO_data/Doublets_filter/", pooln, "/", pooln, ".rds"))
+}
+
+pool_names <- c('Pool11','Pool12')
+path = "/home/Nenghan/GLP1RA_data/HIPPO_data/Doublets_filter/"
+pools_list <- lapply(pool_names, function(pool) {
+   	readRDS(paste0(path, "/", pool, "/", pool, ".rds"))
+})
+object <- merge(pools_list[[1]], y = pools_list[-1], project = project, add.cell.ids = pool_names)
+saveRDS(object, file = paste0("/home/Nenghan/GLP1RA_data/HIPPO_data/AfterQC/HIPPO_obj.rds"))
